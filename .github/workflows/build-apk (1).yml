@@ -1,0 +1,160 @@
+name: Build APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_release_tag:
+        description: "Release tag that contains ai-animation-modeling-source.zip"
+        required: true
+        type: string
+      build_type:
+        description: "debug or release"
+        required: false
+        default: debug
+        type: choice
+        options:
+          - debug
+          - release
+
+concurrency:
+  group: build-apk-${{ inputs.source_release_tag }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  SOURCE_ASSET: ai-animation-modeling-source.zip
+  GRADLE_VERSION: "8.10.2"
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Validate tag input
+        env:
+          TAG: ${{ inputs.source_release_tag }}
+        run: |
+          if ! printf '%s' "$TAG" | grep -Eq '^[A-Za-z0-9._/-]{1,100}$' || printf '%s' "$TAG" | grep -q '\.\.'; then
+            echo "::error::invalid source_release_tag"
+            exit 1
+          fi
+
+      - name: Download source asset from release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.source_release_tag }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/dl"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$SOURCE_ASSET" --dir "$RUNNER_TEMP/dl"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$SOURCE_ASSET.sha256" --dir "$RUNNER_TEMP/dl" || echo "no checksum asset published"
+          ls -l "$RUNNER_TEMP/dl"
+
+      - name: Verify checksum
+        run: |
+          cd "$RUNNER_TEMP/dl"
+          if [ -f "$SOURCE_ASSET.sha256" ]; then
+            expected=$(awk '{print $1}' "$SOURCE_ASSET.sha256" | head -n1)
+            actual=$(sha256sum "$SOURCE_ASSET" | awk '{print $1}')
+            if [ "$expected" != "$actual" ]; then
+              echo "::error::checksum mismatch"
+              exit 1
+            fi
+            echo "checksum ok: $actual"
+          else
+            echo "::warning::no checksum asset, skipping verification (sha256: $(sha256sum "$SOURCE_ASSET" | awk '{print $1}'))"
+          fi
+
+      - name: Safe extract
+        run: |
+          python3 - <<'PY'
+          import os, re, sys, zipfile
+          zpath = os.path.join(os.environ["RUNNER_TEMP"], "dl", os.environ["SOURCE_ASSET"])
+          dest = os.path.realpath(os.path.join(os.environ["GITHUB_WORKSPACE"], "src"))
+          MAX_ENTRIES, MAX_TOTAL, MAX_RATIO = 20000, 2 * 1024**3, 200
+          os.makedirs(dest, exist_ok=True)
+          with zipfile.ZipFile(zpath) as z:
+              infos = z.infolist()
+              if len(infos) > MAX_ENTRIES:
+                  sys.exit("too many entries")
+              total = 0
+              for i in infos:
+                  n = i.filename
+                  if not n or "\x00" in n or "\\" in n or n.startswith("/") or re.match(r"^[A-Za-z]:", n) or ".." in n.split("/"):
+                      sys.exit(f"unsafe path: {n!r}")
+                  if (i.external_attr >> 16) & 0o170000 == 0o120000:
+                      sys.exit(f"symlink not allowed: {n!r}")
+                  total += i.file_size
+                  if total > MAX_TOTAL:
+                      sys.exit("archive too large")
+                  if i.compress_size and i.file_size / i.compress_size > MAX_RATIO:
+                      sys.exit(f"suspicious compression ratio: {n!r}")
+                  target = os.path.realpath(os.path.join(dest, n))
+                  if target != dest and not target.startswith(dest + os.sep):
+                      sys.exit(f"escapes destination: {n!r}")
+              z.extractall(dest)
+          print("extracted", len(infos), "entries")
+          PY
+          if [ ! -f src/settings.gradle.kts ]; then
+            inner=$(find src -maxdepth 2 -name settings.gradle.kts -print -quit)
+            if [ -z "$inner" ]; then echo "::error::settings.gradle.kts not found in source zip"; exit 1; fi
+            echo "SRC_DIR=$GITHUB_WORKSPACE/$(dirname "$inner")" >> "$GITHUB_ENV"
+          else
+            echo "SRC_DIR=$GITHUB_WORKSPACE/src" >> "$GITHUB_ENV"
+          fi
+
+      - name: Reject secrets in source
+        run: |
+          if grep -rEIl --exclude-dir=.git '(ghp_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|AIza[0-9A-Za-z_-]{35}|sk-[A-Za-z0-9]{32,})' "$SRC_DIR"; then
+            echo "::error::source zip appears to contain credentials"
+            exit 1
+          fi
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Install SDK packages
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "platforms;android-35" "build-tools;35.0.0" "platform-tools" >/dev/null
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{ env.GRADLE_VERSION }}
+          cache-read-only: false
+
+      - name: Run unit tests
+        working-directory: ${{ env.SRC_DIR }}
+        run: gradle --no-daemon :core:test :providers:test :orchestration:test :github:test :modellibrary:test :studio:test
+
+      - name: Build APK
+        working-directory: ${{ env.SRC_DIR }}
+        env:
+          BUILD_TYPE: ${{ inputs.build_type }}
+        run: |
+          if [ "$BUILD_TYPE" = "release" ]; then
+            echo "::warning::release build is unsigned unless a signing config is provided"
+            gradle --no-daemon :app:assembleRelease
+          else
+            gradle --no-daemon :app:assembleDebug
+          fi
+
+      - name: Collect APK
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          find "$SRC_DIR/app/build/outputs/apk" -name '*.apk' -exec cp {} "$GITHUB_WORKSPACE/out/" \;
+          ls -l "$GITHUB_WORKSPACE/out"
+          test -n "$(ls -A "$GITHUB_WORKSPACE/out")"
+          (cd "$GITHUB_WORKSPACE/out" && sha256sum *.apk > SHA256SUMS.txt)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ai-animation-modeling-apk
+          path: out/*
+          if-no-files-found: error
+          retention-days: 30

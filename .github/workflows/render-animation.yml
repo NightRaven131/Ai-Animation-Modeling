@@ -1,0 +1,377 @@
+name: Render Animation
+run-name: "render ${{ inputs.job_id }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: "Job id (set by the app)"
+        required: true
+        type: string
+      job_tag:
+        description: "Release tag holding the job package"
+        required: true
+        type: string
+      job_asset:
+        description: "Job package file name"
+        required: true
+        type: string
+      job_sha256:
+        description: "Expected SHA-256 of the job package"
+        required: true
+        type: string
+      project_id:
+        description: "Project id"
+        required: true
+        type: string
+      shards_hint:
+        description: "Number of parallel render shards (0 = automatic, max 16)"
+        required: false
+        default: "0"
+        type: string
+      source_release_tag:
+        description: "Release tag that contains ai-animation-modeling-source.zip (render engine)"
+        required: true
+        type: string
+
+concurrency:
+  group: aam-render-${{ inputs.job_id }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  SOURCE_ASSET: ai-animation-modeling-source.zip
+  PYTHONUNBUFFERED: "1"
+  JOB_ID: ${{ inputs.job_id }}
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    outputs:
+      matrix: ${{ steps.shards.outputs.matrix }}
+      frames: ${{ steps.shards.outputs.frames }}
+      preview_only: ${{ steps.meta.outputs.preview_only }}
+    steps:
+      - name: Validate inputs
+        env:
+          I_JOB_ID: ${{ inputs.job_id }}
+          I_TAG: ${{ inputs.job_tag }}
+          I_ASSET: ${{ inputs.job_asset }}
+          I_SHA: ${{ inputs.job_sha256 }}
+          I_PROJECT: ${{ inputs.project_id }}
+          I_HINT: ${{ inputs.shards_hint }}
+          I_SRC: ${{ inputs.source_release_tag }}
+        run: |
+          fail() { echo "::error::$1"; exit 1; }
+          printf '%s' "$I_JOB_ID" | grep -Eq '^[A-Za-z0-9_-]{1,80}$' || fail "invalid job_id"
+          printf '%s' "$I_TAG" | grep -Eq '^[A-Za-z0-9._-]{1,100}$' || fail "invalid job_tag"
+          printf '%s' "$I_ASSET" | grep -Eq '^[A-Za-z0-9._-]{1,120}\.zip$' || fail "invalid job_asset"
+          printf '%s' "$I_SHA" | grep -Eq '^[0-9a-f]{64}$' || fail "invalid job_sha256"
+          printf '%s' "$I_PROJECT" | grep -Eq '^[A-Za-z0-9_-]{1,64}$' || fail "invalid project_id"
+          printf '%s' "$I_HINT" | grep -Eq '^([0-9]|1[0-6])$' || fail "invalid shards_hint"
+          printf '%s' "$I_SRC" | grep -Eq '^[A-Za-z0-9._/-]{1,100}$' && ! printf '%s' "$I_SRC" | grep -q '\.\.' || fail "invalid source_release_tag"
+
+      - name: Download job package and render engine
+        env:
+          GH_TOKEN: ${{ github.token }}
+          I_TAG: ${{ inputs.job_tag }}
+          I_ASSET: ${{ inputs.job_asset }}
+          I_SRC: ${{ inputs.source_release_tag }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/dl"
+          gh release download "$I_TAG" --repo "$GITHUB_REPOSITORY" --pattern "$I_ASSET" --dir "$RUNNER_TEMP/dl"
+          gh release download "$I_SRC" --repo "$GITHUB_REPOSITORY" --pattern "$SOURCE_ASSET" --dir "$RUNNER_TEMP/dl"
+          gh release download "$I_SRC" --repo "$GITHUB_REPOSITORY" --pattern "$SOURCE_ASSET.sha256" --dir "$RUNNER_TEMP/dl" || echo "no source checksum asset"
+          ls -l "$RUNNER_TEMP/dl"
+
+      - name: Verify checksums
+        env:
+          I_ASSET: ${{ inputs.job_asset }}
+          I_SHA: ${{ inputs.job_sha256 }}
+        run: |
+          cd "$RUNNER_TEMP/dl"
+          actual=$(sha256sum "$I_ASSET" | awk '{print $1}')
+          [ "$actual" = "$I_SHA" ] || { echo "::error::job package checksum mismatch"; exit 1; }
+          if [ -f "$SOURCE_ASSET.sha256" ]; then
+            expected=$(awk '{print $1}' "$SOURCE_ASSET.sha256" | head -n1)
+            [ "$expected" = "$(sha256sum "$SOURCE_ASSET" | awk '{print $1}')" ] || { echo "::error::source checksum mismatch"; exit 1; }
+          else
+            echo "::warning::source zip has no checksum asset"
+          fi
+
+      - name: Extract render engine
+        run: |
+          python3 - <<'PY'
+          import os, re, sys, zipfile
+          zpath = os.path.join(os.environ["RUNNER_TEMP"], "dl", os.environ["SOURCE_ASSET"])
+          dest = os.path.realpath(os.path.join(os.environ["GITHUB_WORKSPACE"], "src"))
+          os.makedirs(dest, exist_ok=True)
+          total = 0
+          with zipfile.ZipFile(zpath) as z:
+              infos = z.infolist()
+              if len(infos) > 20000:
+                  sys.exit("too many entries")
+              for i in infos:
+                  n = i.filename
+                  if not n or "\x00" in n or "\\" in n or n.startswith("/") or re.match(r"^[A-Za-z]:", n) or ".." in n.split("/"):
+                      sys.exit(f"unsafe path: {n!r}")
+                  if (i.external_attr >> 16) & 0o170000 == 0o120000:
+                      sys.exit(f"symlink not allowed: {n!r}")
+                  total += i.file_size
+                  if total > 2 * 1024**3:
+                      sys.exit("archive too large")
+                  t = os.path.realpath(os.path.join(dest, n))
+                  if t != dest and not t.startswith(dest + os.sep):
+                      sys.exit(f"escapes destination: {n!r}")
+              members = [i for i in infos if i.filename.startswith("render-engine/") or "/render-engine/" in i.filename]
+              if not members:
+                  sys.exit("render-engine not found in source zip")
+              z.extractall(dest, members)
+          PY
+          engine=$(find "$GITHUB_WORKSPACE/src" -maxdepth 3 -type d -name render-engine -print -quit)
+          [ -n "$engine" ] || { echo "::error::render-engine directory missing"; exit 1; }
+          mkdir -p "$GITHUB_WORKSPACE/engine"
+          cp -r "$engine/." "$GITHUB_WORKSPACE/engine/"
+          grep -rEIl '(ghp_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|AIza[0-9A-Za-z_-]{35}|sk-[A-Za-z0-9]{32,})' "$GITHUB_WORKSPACE/engine" && { echo "::error::engine contains credential-like strings"; exit 1; } || true
+
+      - name: Extract job package
+        env:
+          I_ASSET: ${{ inputs.job_asset }}
+        run: |
+          python3 "$GITHUB_WORKSPACE/engine/tools/safe_extract.py" "$RUNNER_TEMP/dl/$I_ASSET" "$GITHUB_WORKSPACE/job" 4294967296
+          test -f "$GITHUB_WORKSPACE/job/manifest.json" || { echo "::error::manifest.json missing"; exit 1; }
+
+      - name: Read manifest
+        id: meta
+        run: |
+          python3 - <<'PY'
+          import json, os
+          m = json.load(open(os.path.join(os.environ["GITHUB_WORKSPACE"], "job", "manifest.json")))
+          assert m.get("schema_version") is not None, "manifest schema_version missing"
+          assert m["project_id"] == os.environ.get("PROJECT_ID", m["project_id"]), "project mismatch"
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(f"preview_only={'true' if m.get('preview_only') else 'false'}\n")
+          print("pipeline_version", m.get("pipeline_version"), "frames", m["settings"]["frames"])
+          PY
+        env:
+          PROJECT_ID: ${{ inputs.project_id }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: engine/requirements.txt
+
+      - name: Install system libraries and ffmpeg
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg libgl1 libegl1 libxi6 libxxf86vm1 libxfixes3 libxrender1 libxkbcommon0 libsm6
+
+      - name: Install Blender Python module
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r engine/requirements.txt
+
+      - name: Prepare scene
+        working-directory: ${{ github.workspace }}/engine
+        run: |
+          python -m aam_render prepare --job "$GITHUB_WORKSPACE/job" --out "$GITHUB_WORKSPACE/scene"
+
+      - name: Render preview stills
+        working-directory: ${{ github.workspace }}/engine
+        run: |
+          fps=$(python -c "import json;print(json.load(open('$GITHUB_WORKSPACE/scene/render_settings.json'))['fps'])")
+          per_shot=1
+          if [ "${{ steps.meta.outputs.preview_only }}" = "true" ]; then per_shot=3; fi
+          frames=$(python tools/shot_frames.py "$GITHUB_WORKSPACE/scene/qc_scene.json" "$fps" "$per_shot")
+          python -m aam_render stills --blend "$GITHUB_WORKSPACE/scene/scene.blend" --out "$GITHUB_WORKSPACE/scene/previews" --frames "$frames" --samples 24 --scale 0.5
+
+      - name: Plan shards
+        id: shards
+        env:
+          HINT: ${{ inputs.shards_hint }}
+          PREVIEW: ${{ steps.meta.outputs.preview_only }}
+        run: |
+          out=$(python3 "$GITHUB_WORKSPACE/engine/tools/plan_shards.py" "$GITHUB_WORKSPACE/scene/render_settings.json" "$HINT" "$PREVIEW")
+          echo "matrix=$(python3 -c "import json,sys;print(json.dumps(json.loads(sys.argv[1])['matrix']))" "$out")" >> "$GITHUB_OUTPUT"
+          echo "frames=$(python3 -c "import json,sys;print(json.loads(sys.argv[1])['frames'])" "$out")" >> "$GITHUB_OUTPUT"
+          echo "$out"
+
+      - name: Fail on pipeline errors
+        run: |
+          python3 - <<'PY'
+          import json, os
+          s = json.load(open(os.path.join(os.environ["GITHUB_WORKSPACE"], "scene", "status.json")))
+          for e in s["errors"]:
+              print("::error::" + e)
+          for w in s["warnings"]:
+              print("::warning::" + w)
+          for l in s["limitations"]:
+              print("::notice::limitation: " + l)
+          raise SystemExit(1 if s["errors"] else 0)
+          PY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aam-preview-${{ inputs.job_id }}
+          path: |
+            scene/previews/**
+            scene/status.json
+            scene/rig_report.json
+            scene/qc_scene.json
+          if-no-files-found: error
+          retention-days: 7
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aam-scene-${{ inputs.job_id }}
+          path: |
+            scene/scene.blend
+            scene/render_settings.json
+          if-no-files-found: error
+          retention-days: 2
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aam-engine-${{ inputs.job_id }}
+          path: engine
+          if-no-files-found: error
+          retention-days: 2
+
+  render:
+    needs: prepare
+    if: needs.prepare.outputs.preview_only != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      max-parallel: 16
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    name: render shard ${{ matrix.shard }} (${{ matrix.start }}-${{ matrix.end }})
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: aam-engine-${{ inputs.job_id }}
+          path: engine
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: aam-scene-${{ inputs.job_id }}
+          path: scene
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: engine/requirements.txt
+
+      - name: Install system libraries
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libgl1 libegl1 libxi6 libxxf86vm1 libxfixes3 libxrender1 libxkbcommon0 libsm6
+
+      - name: Install Blender Python module
+        run: python -m pip install -r engine/requirements.txt
+
+      - name: Render frames
+        working-directory: ${{ github.workspace }}/engine
+        run: |
+          python -m aam_render render --blend "$GITHUB_WORKSPACE/scene/scene.blend" --out "$GITHUB_WORKSPACE/frames" --start ${{ matrix.start }} --end ${{ matrix.end }}
+
+      - name: Check shard output
+        run: |
+          count=$(find frames -name 'frame_*.png' | wc -l)
+          expected=$(( ${{ matrix.end }} - ${{ matrix.start }} + 1 ))
+          echo "rendered $count of $expected frames"
+          [ "$count" -eq "$expected" ] || { echo "::error::shard produced $count frames, expected $expected"; exit 1; }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aam-frames-${{ inputs.job_id }}-${{ matrix.shard }}
+          path: frames
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  finish:
+    needs: [prepare, render]
+    if: needs.prepare.outputs.preview_only != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: aam-engine-${{ inputs.job_id }}
+          path: engine
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: aam-scene-${{ inputs.job_id }}
+          path: scene
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: aam-frames-${{ inputs.job_id }}-*
+          path: frames
+          merge-multiple: true
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: engine/requirements.txt
+
+      - name: Install ffmpeg and libraries
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg libgl1 libegl1 libxi6 libxxf86vm1 libxfixes3 libxrender1 libxkbcommon0 libsm6
+          python -m pip install -r engine/requirements.txt
+
+      - name: Check frame sequence
+        env:
+          FRAMES: ${{ needs.prepare.outputs.frames }}
+        run: |
+          python3 - <<'PY'
+          import os
+          n = int(os.environ["FRAMES"])
+          have = {int(f[6:11]) for f in os.listdir("frames") if f.startswith("frame_") and f.endswith(".png")}
+          missing = sorted(set(range(1, n + 1)) - have)
+          if missing:
+              print("::error::missing frames: " + str(missing[:20]))
+              raise SystemExit(1)
+          print("all", n, "frames present")
+          PY
+
+      - name: Encode video
+        working-directory: ${{ github.workspace }}/engine
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/result"
+          audio_args=()
+          if [ -f "$GITHUB_WORKSPACE/job/audio/track.wav" ]; then audio_args=(--audio "$GITHUB_WORKSPACE/job/audio/track.wav"); fi
+          python -m aam_render encode --frames "$GITHUB_WORKSPACE/frames" --out "$GITHUB_WORKSPACE/result/final.mp4" --settings "$GITHUB_WORKSPACE/scene/render_settings.json" "${audio_args[@]}"
+
+      - name: Verify video
+        working-directory: ${{ github.workspace }}/engine
+        run: |
+          python -m aam_render verify --video "$GITHUB_WORKSPACE/result/final.mp4" --settings "$GITHUB_WORKSPACE/scene/render_settings.json" --report "$GITHUB_WORKSPACE/result/video_qc.json"
+          ffmpeg -y -hide_banner -loglevel error -ss 1 -i "$GITHUB_WORKSPACE/result/final.mp4" -frames:v 1 -vf scale=480:-2 "$GITHUB_WORKSPACE/result/thumb.png"
+          (cd "$GITHUB_WORKSPACE/result" && sha256sum final.mp4 > final.mp4.sha256)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aam-result-${{ inputs.job_id }}
+          path: result/*
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Summary
+        run: |
+          {
+            echo "### Render finished"
+            echo ""
+            echo "- video: final.mp4 ($(du -h result/final.mp4 | cut -f1))"
+            echo "- frames: ${{ needs.prepare.outputs.frames }}"
+          } >> "$GITHUB_STEP_SUMMARY"
